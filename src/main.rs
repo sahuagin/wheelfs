@@ -68,6 +68,19 @@ enum Cmd {
         #[arg(long)]
         keep_pyc: bool,
     },
+    /// Restamp existing wheels with this machine's platform tag, replacing
+    /// each file. Needed after a FreeBSD patch, which changes the tag.
+    Retag {
+        /// Wheels, or directories of wheels.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Platform tag to stamp (default: computed for this machine).
+        #[arg(long)]
+        platform_tag: Option<String>,
+        /// Show what would change without changing anything.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// Print the platform tag this machine expects in wheel filenames.
     PlatformTag,
 }
@@ -92,6 +105,13 @@ fn main() -> Result<()> {
                 None => local_platform_tag()?,
             };
             materialize(&packages, &outdir, &python, &pkg_dir, no_fetch, &tag, keep_pyc)
+        }
+        Cmd::Retag { paths, platform_tag, dry_run } => {
+            let tag = match platform_tag {
+                Some(t) => t,
+                None => local_platform_tag()?,
+            };
+            retag(&paths, &tag, dry_run)
         }
         Cmd::PlatformTag => {
             println!("{}", local_platform_tag()?);
@@ -541,6 +561,170 @@ fn convert(pkg: &Path, outdir: &Path, platform_tag: &str, keep_pyc: bool) -> Res
     Ok((info, out_path))
 }
 
+/// Why a wheel stamped `from` must not be restamped as `to`, if it must not.
+/// Tags look like `freebsd_15_1_release_p1_amd64`. The patch level never
+/// changes the ABI, and a newer minor release runs binaries from an older one.
+/// Anything else needs a wheel converted from the right pkg.
+fn retag_blocker(from: &str, to: &str) -> Option<String> {
+    let parse = |tag: &str| -> Option<(u32, u32, String)> {
+        let parts: Vec<&str> = tag.split('_').collect();
+        if parts.len() < 4 || parts[0] != "freebsd" {
+            return None;
+        }
+        Some((parts[1].parse().ok()?, parts[2].parse().ok()?, parts[parts.len() - 1].to_string()))
+    };
+    let Some((from_major, from_minor, from_arch)) = parse(from) else {
+        return Some(format!("{from} is not a FreeBSD release tag"));
+    };
+    let Some((to_major, to_minor, to_arch)) = parse(to) else {
+        return Some(format!("{to} is not a FreeBSD release tag"));
+    };
+    if from_arch != to_arch {
+        return Some(format!("built for {from_arch}, not {to_arch}"));
+    }
+    if from_major != to_major || from_minor > to_minor {
+        return Some(format!(
+            "built for FreeBSD {from_major}.{from_minor}, not {to_major}.{to_minor}"
+        ));
+    }
+    None
+}
+
+#[derive(Debug, PartialEq)]
+enum Retagged {
+    /// Pure python, or already stamped with the wanted tag.
+    Unchanged,
+    /// The new file name.
+    Renamed(String),
+}
+
+/// Restamp one wheel: new WHEEL tags, the matching RECORD line and file name.
+/// Every other entry is copied as is. The old file is removed only once the
+/// new one is complete.
+fn retag_wheel(path: &Path, platform_tag: &str, dry_run: bool) -> Result<Retagged> {
+    let old_name = path.file_name().context("no file name")?.to_string_lossy().into_owned();
+    // {name}-{version}[-{build}]-{python}-{abi}-{platform}.whl
+    let parts: Vec<&str> = old_name
+        .strip_suffix(".whl")
+        .context("not a .whl file")?
+        .rsplitn(4, '-')
+        .collect();
+    let [platform, _, _, stem] = parts.as_slice() else {
+        bail!("not a wheel file name");
+    };
+    if *platform == "any" || *platform == platform_tag {
+        return Ok(Retagged::Unchanged);
+    }
+    for p in platform.split('.') {
+        if let Some(why) = retag_blocker(p, platform_tag) {
+            bail!("{why}");
+        }
+    }
+
+    let mut zr = zip::ZipArchive::new(File::open(path)?)?;
+    let wheel_path = zr
+        .file_names()
+        .find(|n| n.split_once('/').is_some_and(|(d, f)| d.ends_with(".dist-info") && f == "WHEEL"))
+        .context("no dist-info/WHEEL")?
+        .to_string();
+    let record_path = wheel_path.replace("/WHEEL", "/RECORD");
+    let mut read = |name: &str| -> Result<String> {
+        let mut text = String::new();
+        zr.by_name(name).with_context(|| format!("no {name}"))?.read_to_string(&mut text)?;
+        Ok(text)
+    };
+    let (wheel_meta, fname_tag) = restamp_wheel(&read(&wheel_path)?, platform_tag)?;
+    let record_prefix = format!("{wheel_path},");
+    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(wheel_meta.as_bytes()));
+    let mut record = String::new();
+    let mut recorded = false;
+    for line in read(&record_path)?.lines() {
+        if line.starts_with(&record_prefix) {
+            record.push_str(&format!("{record_prefix}sha256={digest},{}\n", wheel_meta.len()));
+            recorded = true;
+        } else {
+            record.push_str(line);
+            record.push('\n');
+        }
+    }
+    if !recorded {
+        bail!("RECORD does not list {wheel_path}");
+    }
+
+    let new_name = format!("{stem}-{fname_tag}.whl");
+    let new_path = path.with_file_name(&new_name);
+    if new_path.exists() {
+        bail!("{new_name} already exists");
+    }
+    if dry_run {
+        return Ok(Retagged::Renamed(new_name));
+    }
+
+    // Not named .whl until it is complete, so nothing can pick up half a file.
+    let tmp = path.with_file_name(format!(".{new_name}.{}.tmp", std::process::id()));
+    let mut write = || -> Result<()> {
+        let mut zw = zip::ZipWriter::new(File::create(&tmp)?);
+        for i in 0..zr.len() {
+            let entry = zr.by_index_raw(i)?;
+            if entry.name() != wheel_path && entry.name() != record_path {
+                zw.raw_copy_file(entry)?;
+            }
+        }
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(0o644);
+        zw.start_file(&*wheel_path, opts)?;
+        zw.write_all(wheel_meta.as_bytes())?;
+        zw.start_file(&*record_path, opts)?;
+        zw.write_all(record.as_bytes())?;
+        zw.finish()?.sync_all()?;
+        std::fs::rename(&tmp, &new_path)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::remove_file(path)?;
+    Ok(Retagged::Renamed(new_name))
+}
+
+fn retag(paths: &[PathBuf], platform_tag: &str, dry_run: bool) -> Result<()> {
+    let mut wheels: BTreeSet<PathBuf> = BTreeSet::new();
+    for path in paths {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                let file = entry?.path();
+                if file.extension().is_some_and(|e| e == "whl") {
+                    wheels.insert(file);
+                }
+            }
+        } else {
+            wheels.insert(path.clone());
+        }
+    }
+    let (mut renamed, mut unchanged, mut failed) = (0, 0, 0);
+    for wheel in &wheels {
+        match retag_wheel(wheel, platform_tag, dry_run) {
+            Ok(Retagged::Unchanged) => unchanged += 1,
+            Ok(Retagged::Renamed(name)) => {
+                renamed += 1;
+                println!("{name}");
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("not retagged: {}: {e:#}", wheel.display());
+            }
+        }
+    }
+    let verb = if dry_run { "would retag" } else { "retagged" };
+    println!("{verb} {renamed} wheel(s) as {platform_tag}, {unchanged} needed no change");
+    if failed > 0 {
+        bail!("{failed} wheel(s) could not be retagged");
+    }
+    Ok(())
+}
+
 /// Map a requested name to a pkg name: pass py3* names through, otherwise
 /// prefix with pyXY-. (Ports occasionally rename — pyyaml is py312-yaml —
 /// pass the pkg name directly for those.)
@@ -674,4 +858,98 @@ fn dirs_cache_dir() -> Result<PathBuf> {
     let d = PathBuf::from(home).join(".cache/wheelfs/pkgs");
     std::fs::create_dir_all(&d)?;
     Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const P1: &str = "freebsd_15_1_release_p1_amd64";
+    const P8: &str = "freebsd_15_1_release_p8_amd64";
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wheelfs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_wheel(dir: &Path, tag: &str) -> PathBuf {
+        let path = dir.join(format!("demo-1.0-cp312-cp312-{tag}.whl"));
+        let mut zw = zip::ZipWriter::new(File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+        let wheel = format!("Wheel-Version: 1.0\nTag: cp312-cp312-{tag}\n");
+        for (name, data) in [
+            ("demo/lib.so", "binary"),
+            ("demo-1.0.dist-info/WHEEL", wheel.as_str()),
+            (
+                "demo-1.0.dist-info/RECORD",
+                "demo/lib.so,sha256=abc,6\ndemo-1.0.dist-info/WHEEL,sha256=old,1\ndemo-1.0.dist-info/RECORD,,\n",
+            ),
+        ] {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(data.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        path
+    }
+
+    fn read_entry(wheel: &Path, name: &str) -> (String, Option<u32>) {
+        let mut zr = zip::ZipArchive::new(File::open(wheel).unwrap()).unwrap();
+        let mut entry = zr.by_name(name).unwrap();
+        let mut text = String::new();
+        entry.read_to_string(&mut text).unwrap();
+        (text, entry.unix_mode().map(|m| m & 0o777))
+    }
+
+    #[test]
+    fn only_compatible_platforms_can_be_retagged() {
+        assert_eq!(retag_blocker(P1, P8), None);
+        assert_eq!(retag_blocker(P8, P1), None);
+        assert_eq!(retag_blocker("freebsd_15_0_release_p9_amd64", P8), None);
+        assert_eq!(retag_blocker("freebsd_15_1_release_amd64", P8), None);
+        assert!(retag_blocker("freebsd_15_2_release_amd64", P8).is_some());
+        assert!(retag_blocker("freebsd_14_3_release_p1_amd64", P8).is_some());
+        assert!(retag_blocker("freebsd_15_1_release_p1_arm64", P8).is_some());
+        assert!(retag_blocker("manylinux_2_17_x86_64", P8).is_some());
+    }
+
+    #[test]
+    fn retag_updates_name_wheel_and_record_and_keeps_the_rest() {
+        let dir = test_dir("retag");
+        let old = make_wheel(&dir, P1);
+        let name = format!("demo-1.0-cp312-cp312-{P8}.whl");
+        assert_eq!(retag_wheel(&old, P8, true).unwrap(), Retagged::Renamed(name.clone()));
+        assert!(old.exists(), "a dry run changes nothing");
+
+        assert_eq!(retag_wheel(&old, P8, false).unwrap(), Retagged::Renamed(name.clone()));
+        assert!(!old.exists());
+        let new = dir.join(&name);
+        let (wheel, _) = read_entry(&new, "demo-1.0.dist-info/WHEEL");
+        assert_eq!(wheel, format!("Wheel-Version: 1.0\nTag: cp312-cp312-{P8}\n"));
+        let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(wheel.as_bytes()));
+        assert_eq!(
+            read_entry(&new, "demo-1.0.dist-info/RECORD").0,
+            format!(
+                "demo/lib.so,sha256=abc,6\ndemo-1.0.dist-info/WHEEL,sha256={digest},{}\ndemo-1.0.dist-info/RECORD,,\n",
+                wheel.len()
+            )
+        );
+        assert_eq!(read_entry(&new, "demo/lib.so"), ("binary".to_string(), Some(0o755)));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        assert_eq!(retag_wheel(&new, P8, false).unwrap(), Retagged::Unchanged);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn retag_does_not_replace_an_existing_wheel() {
+        let dir = test_dir("exists");
+        let old = make_wheel(&dir, P1);
+        let new = make_wheel(&dir, P8);
+        let before = std::fs::read(&new).unwrap();
+        assert!(retag_wheel(&old, P8, false).is_err());
+        assert!(old.exists());
+        assert_eq!(std::fs::read(&new).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

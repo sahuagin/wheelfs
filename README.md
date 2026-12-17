@@ -15,6 +15,9 @@ wheelfs convert /var/cache/pkg/py312-numpy-2.4.6_1,1.pkg -o ~/wheels
 wheelfs materialize contourpy scikit-learn -o ~/wheels
 
 uv pip install --no-index --find-links ~/wheels contourpy
+
+# after a FreeBSD patch: restamp the wheels you already have
+wheelfs retag ~/wheels
 ```
 
 Conversion is extraction + re-zip:
@@ -26,7 +29,10 @@ Conversion is extraction + re-zip:
 - restamp the `WHEEL` tags with **this machine's** platform tag
   (`wheelfs platform-tag`) — FreeBSD tags embed the patch level
   (`freebsd_15_1_release_p1_amd64`), so wheels built elsewhere rarely match
-  the client without this;
+  the client without this. The same goes for your own wheels after a patch:
+  `uv` refuses them until `wheelfs retag` restamps them (`-n` shows what it
+  would do). It refuses wheels from another major version, a newer minor
+  version or another CPU, which need converting again;
 - regenerate `RECORD` with fresh sha256 digests.
 
 Pure packages come out `py3-none-any`; compiled ones keep their original
