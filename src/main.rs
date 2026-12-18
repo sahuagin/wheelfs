@@ -503,6 +503,7 @@ fn convert(pkg: &Path, outdir: &Path, platform_tag: &str, keep_pyc: bool) -> Res
         })
         .unwrap_or_default();
     let data_dir = format!("{}.data", distinfo.trim_end_matches(".dist-info"));
+    let mut written_scripts = BTreeSet::new();
     for (base, (mode, data)) in &payload.bins {
         // ports suffix flavored wrappers with the python version: f2py-3.12
         let stem = base
@@ -512,9 +513,16 @@ fn convert(pkg: &Path, outdir: &Path, platform_tag: &str, keep_pyc: bool) -> Res
             .unwrap_or(base);
         let is_wrapper = data.starts_with(b"#!")
             && (entry_names.iter().any(|n| n == base || n == stem));
-        if !is_wrapper {
-            write_file(&mut zw, &format!("{data_dir}/scripts/{base}"), *mode | 0o111, data)?;
+        if is_wrapper {
+            continue;
         }
+        // bins is sorted, so a plain `tool` is written before `tool-3.12`;
+        // when both survive, the plain one wins.
+        let name = script_name(base, payload.pyver.as_deref());
+        if !written_scripts.insert(name.clone()) {
+            continue;
+        }
+        write_file(&mut zw, &format!("{data_dir}/scripts/{name}"), *mode | 0o111, data)?;
     }
     write_file(&mut zw, &format!("{distinfo}/WHEEL"), 0o644, wheel_meta.as_bytes())?;
 
@@ -539,6 +547,18 @@ fn convert(pkg: &Path, outdir: &Path, platform_tag: &str, keep_pyc: bool) -> Res
         }
     }
     Ok((info, out_path))
+}
+
+/// The name a kept bin/ program gets in the wheel. Ports install a
+/// flavored program under a name ending in its python version (`ruff-3.12`)
+/// so several pythons can share /usr/local/bin; in a venv there is only one
+/// python, so the program gets its plain name back. Only the suffix that
+/// matches the pkg's own python is removed: `foo-2` keeps its name.
+fn script_name(base: &str, pyver: Option<&str>) -> String {
+    match pyver.and_then(|v| base.strip_suffix(&format!("-{v}"))) {
+        Some(plain) if !plain.is_empty() => plain.to_string(),
+        _ => base.to_string(),
+    }
 }
 
 /// Map a requested name to a pkg name: pass py3* names through, otherwise
@@ -674,4 +694,23 @@ fn dirs_cache_dir() -> Result<PathBuf> {
     let d = PathBuf::from(home).join(".cache/wheelfs/pkgs");
     std::fs::create_dir_all(&d)?;
     Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_name_drops_the_python_suffix() {
+        assert_eq!(script_name("ruff-3.12", Some("3.12")), "ruff");
+        assert_eq!(script_name("maturin-3.12", Some("3.12")), "maturin");
+    }
+
+    #[test]
+    fn script_name_keeps_other_suffixes() {
+        assert_eq!(script_name("foo-2", Some("3.12")), "foo-2");
+        assert_eq!(script_name("bar-3.11", Some("3.12")), "bar-3.11");
+        assert_eq!(script_name("ruff-3.12", None), "ruff-3.12");
+        assert_eq!(script_name("-3.12", Some("3.12")), "-3.12");
+    }
 }
